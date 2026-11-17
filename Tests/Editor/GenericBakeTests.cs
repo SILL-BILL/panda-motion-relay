@@ -247,6 +247,77 @@ namespace SillBill.PandaMotionRelay.Tests
             yield return new ExitPlayMode();
         }
 
+        [UnityTest]
+        public IEnumerator BakeCancellationDuringLargeOptimalReductionRestoresStateAndDoesNotSaveAsset()
+        {
+            yield return new EnterPlayMode();
+            yield return CheckCancellationDuringLargeOptimalReduction();
+            yield return new ExitPlayMode();
+        }
+
+        private IEnumerator CheckCancellationDuringLargeOptimalReduction()
+        {
+            var setup = FingerBakeTimeline(true);
+            var timeline = (TimelineAsset)setup.Director.playableAsset;
+            timeline.editorSettings.frameRate = 240;
+            setup.Clips[0].duration = 20;
+            setup.Clips[1].start = 20;
+            setup.Clips[1].duration = .5;
+            setup.Clips[2].start = 20.5;
+            setup.Clips[2].duration = .5;
+            setup.Director.time = .25;
+            var directorMode = setup.Director.timeUpdateMode;
+            var directorState = setup.Director.state;
+            setup.A.cullingMode = AnimatorCullingMode.CullCompletely;
+            setup.B.cullingMode = AnimatorCullingMode.CullUpdateTransforms;
+            var target = Snapshot(setup.Target);
+            var driverA = Snapshot(setup.A);
+            var driverB = Snapshot(setup.B);
+            var request = BakeRequest(setup);
+            request.optimalReduction = 1f;
+            int samples = 0;
+            var reductionUpdates = new List<float>();
+            request.progress = _ => samples++;
+            request.reductionProgress = value => reductionUpdates.Add(value);
+            request.cancel = () => reductionUpdates.Count >= 2;
+            bool completed = false;
+            Exception failure = null;
+            var operation = HumanoidGenericBaker.Bake(request, _ => completed = true);
+            try
+            {
+                while (true)
+                {
+                    bool more;
+                    try { more = operation.MoveNext(); }
+                    catch (Exception exception) { failure = exception; break; }
+                    if (!more) break;
+                    // This synthetic rig needs no native constraint updates. Batch its
+                    // sampling steps so the test does not wait thousands of editor frames.
+                    if (reductionUpdates.Count > 0 || samples % 128 == 0)
+                        yield return operation.Current;
+                }
+            }
+            finally { (operation as IDisposable)?.Dispose(); }
+            Assert.That(samples, Is.EqualTo(5041));
+            // Both reports must occur while reducing the first channel.
+            Assert.That(reductionUpdates, Is.EqualTo(new[] { 0f, 0f }));
+            Assert.That(failure, Is.TypeOf<OperationCanceledException>());
+            Assert.That(completed, Is.False);
+            Assert.That(File.Exists(request.outputPath), Is.False);
+            Assert.That(File.Exists(request.outputPath + ".meta"), Is.False);
+            Assert.That(AssetDatabase.LoadMainAssetAtPath(request.outputPath), Is.Null);
+            Assert.That(HumanoidGenericBaker.IsBaking, Is.False);
+            Assert.That(setup.Director.time, Is.EqualTo(.25));
+            Assert.That(setup.Director.timeUpdateMode, Is.EqualTo(directorMode));
+            Assert.That(setup.Director.state, Is.EqualTo(directorState));
+            AssertSnapshot(setup.Target, target);
+            AssertSnapshot(setup.A, driverA);
+            AssertSnapshot(setup.B, driverB);
+            Assert.That(setup.A.cullingMode, Is.EqualTo(AnimatorCullingMode.CullCompletely));
+            Assert.That(setup.B.cullingMode, Is.EqualTo(AnimatorCullingMode.CullUpdateTransforms));
+            TearDown(); CleanBakeAssets();
+        }
+
         private CutSetup FingerBakeTimeline(bool motionRoot)
         {
             var setup = RootTimeline(motionRoot);

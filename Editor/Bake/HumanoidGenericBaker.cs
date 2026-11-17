@@ -27,6 +27,7 @@ namespace SillBill.PandaMotionRelay.Editor
         public BakeSpace bakeSpace = BakeSpace.Local;
         public float optimalReduction;
         public Action<float> progress;
+        public Action<float> reductionProgress;
         public Action<float> validationProgress;
         public Func<bool> cancel;
     }
@@ -243,7 +244,7 @@ namespace SillBill.PandaMotionRelay.Editor
                 if (worldValidation != null)
                     for (int i = 0; i < samples.Count; i++)
                     {
-                        if (request.cancel != null && request.cancel()) throw new OperationCanceledException("Bake canceled.");
+                        ThrowIfCanceled(request);
                         scope.EvaluateSample(director, samples[i].TimelineTime);
                         yield return null;
                         MotionRelayEvaluation.ApplyPendingPoses();
@@ -254,7 +255,7 @@ namespace SillBill.PandaMotionRelay.Editor
                 // and its defaults for channels not explicitly animated by a driver clip.
                 for (int i = 0; i < samples.Count; i++)
                 {
-                    if (request.cancel != null && request.cancel()) throw new OperationCanceledException("Bake canceled.");
+                    ThrowIfCanceled(request);
                     scope.EvaluateSample(director, samples[i].TimelineTime);
                     // A normal coroutine resumes on the following Update, after the evaluated
                     // frame's ConstraintManager and Relay LateUpdate. Avoid WaitForEndOfFrame,
@@ -278,12 +279,21 @@ namespace SillBill.PandaMotionRelay.Editor
                     anchors.Add(i);
                     stepStarts.Add(samples[i - 1].KeyTime);
                 }
-                foreach (var channel in channels)
+                for (int i = 0; i < channels.Count; i++)
                 {
-                    if (request.cancel != null && request.cancel()) throw new OperationCanceledException("Bake canceled.");
-                    channel.Write(result, reduction, anchors);
+                    float progress = (float)i / channels.Count;
+                    if (reduction > 0f) request.reductionProgress?.Invoke(progress);
+                    ThrowIfCanceled(request);
+                    foreach (var step in channels[i].Write(result, reduction, anchors))
+                    {
+                        request.reductionProgress?.Invoke(progress);
+                        yield return step;
+                        ThrowIfCanceled(request);
+                    }
                     if (reduction > 0f) yield return null;
                 }
+                if (reduction > 0f) request.reductionProgress?.Invoke(1f);
+                ThrowIfCanceled(request);
                 result.EnsureQuaternionContinuity();
                 foreach (var binding in AnimationUtility.GetCurveBindings(result))
                 {
@@ -294,6 +304,7 @@ namespace SillBill.PandaMotionRelay.Editor
                     AnimationUtility.SetEditorCurve(result, binding, curve);
                 }
                 // Check again immediately before saving to prevent an accidental overwrite.
+                ThrowIfCanceled(request);
                 ValidateOutputPath(request.outputPath);
                 AssetDatabase.CreateAsset(result, request.outputPath);
                 AssetDatabase.SaveAssetIfDirty(result);
@@ -321,6 +332,11 @@ namespace SillBill.PandaMotionRelay.Editor
                 }
             }
             completed?.Invoke(result);
+        }
+
+        private static void ThrowIfCanceled(GenericBakeRequest request)
+        {
+            if (request.cancel?.Invoke() == true) throw new OperationCanceledException("Bake canceled.");
         }
 
         private sealed class BoneCurves
@@ -378,7 +394,7 @@ namespace SillBill.PandaMotionRelay.Editor
                 keys[4].Add(new Keyframe(time, value.x)); keys[5].Add(new Keyframe(time, value.y)); keys[6].Add(new Keyframe(time, value.z));
             }
 
-            public void Write(AnimationClip clip, float reduction, SortedSet<int> anchors)
+            public IEnumerable Write(AnimationClip clip, float reduction, SortedSet<int> anchors)
             {
                 bool[] rotationKeys = null;
                 bool[] positionKeys = null;
@@ -386,11 +402,15 @@ namespace SillBill.PandaMotionRelay.Editor
                 {
                     // Quaternion chord length is stable even for angles too small for a float dot/acos test.
                     float rotationLimit = 2f * Mathf.Sin(0.05f * reduction * Mathf.Deg2Rad / 4f);
-                    rotationKeys = Reduce(anchors, rotationLimit * rotationLimit, RotationErrorSquared);
+                    rotationKeys = new bool[keys[0].Count];
+                    foreach (var step in Reduce(anchors, rotationLimit * rotationLimit, RotationErrorSquared, rotationKeys))
+                        yield return step;
                     if (position)
                     {
                         float positionLimit = 0.0001f * reduction;
-                        positionKeys = Reduce(anchors, positionLimit * positionLimit, PositionErrorSquared);
+                        positionKeys = new bool[keys[0].Count];
+                        foreach (var step in Reduce(anchors, positionLimit * positionLimit, PositionErrorSquared, positionKeys))
+                            yield return step;
                     }
                 }
                 for (int i = 0; i < keys.Length; i++)
@@ -408,9 +428,8 @@ namespace SillBill.PandaMotionRelay.Editor
                 }
             }
 
-            private bool[] Reduce(SortedSet<int> anchors, float limitSquared, Func<int, int, int, float, float> errorSquared)
+            private IEnumerable Reduce(SortedSet<int> anchors, float limitSquared, Func<int, int, int, float, float> errorSquared, bool[] retained)
             {
-                var retained = new bool[keys[0].Count];
                 var spans = new Stack<(int Start, int End)>();
                 int previousAnchor = 0;
                 foreach (int anchor in anchors)
@@ -421,6 +440,8 @@ namespace SillBill.PandaMotionRelay.Editor
                 }
 
                 // Split at the worst sample until every retained span fits the error limit.
+                const int samplesPerUpdate = 4096;
+                int scanned = 0;
                 while (spans.Count > 0)
                 {
                     var (start, end) = spans.Pop();
@@ -430,6 +451,12 @@ namespace SillBill.PandaMotionRelay.Editor
                     int split = -1;
                     for (int i = start + 1; i < end; i++)
                     {
+                        if (scanned == samplesPerUpdate)
+                        {
+                            scanned = 0;
+                            yield return null;
+                        }
+                        scanned++;
                         float t = (keys[0][i].time - startTime) / duration;
                         float error = errorSquared(start, end, i, t);
                         if (float.IsNaN(error) || float.IsPositiveInfinity(error))
@@ -450,7 +477,6 @@ namespace SillBill.PandaMotionRelay.Editor
                     if (split - start > 1) spans.Push((start, split));
                     if (end - split > 1) spans.Push((split, end));
                 }
-                return retained;
             }
 
             private Vector3 PositionAt(int index) =>

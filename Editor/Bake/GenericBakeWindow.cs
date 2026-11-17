@@ -94,6 +94,7 @@ namespace SillBill.PandaMotionRelay.Editor
             var runner = host.AddComponent<GenericBakeRunner>();
             request.cancel = () => runner.canceled;
             request.progress = value => runner.canceled |= EditorUtility.DisplayCancelableProgressBar("Panda Motion Relay Bake", "Sampling evaluated target pose", value);
+            request.reductionProgress = value => runner.canceled |= EditorUtility.DisplayCancelableProgressBar("Panda Motion Relay Bake", "Reducing animation keys", value);
             request.validationProgress = value => runner.canceled |= EditorUtility.DisplayCancelableProgressBar("Panda Motion Relay Bake", "World → Root: 全範囲のScale / Translationを検証中", value);
             runner.operation = HumanoidGenericBaker.Bake(request, clip => { Selection.activeObject = clip; EditorGUIUtility.PingObject(clip); });
             runner.StartCoroutine(runner.Run());
