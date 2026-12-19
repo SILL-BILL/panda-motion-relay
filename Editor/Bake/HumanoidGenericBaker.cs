@@ -26,6 +26,11 @@ namespace SillBill.PandaMotionRelay.Editor
         public string outputPath;
         public BakeSpace bakeSpace = BakeSpace.Local;
         public float optimalReduction;
+        // Explicit opt-ins preserve the API behavior of existing callers. The Bake Window enables local cut sampling.
+        public bool sampleCutNeighborhood;
+        public bool bakeBlendShapes;
+        public bool restoreBlendShapeBaseline;
+        public Action<float> writeProgress;
         public Action<float> progress;
         public Action<float> reductionProgress;
         public Action<float> validationProgress;
@@ -90,7 +95,14 @@ namespace SillBill.PandaMotionRelay.Editor
                 if (bone == target.transform || !bone.IsChildOf(target.transform) || !paths.Add(AnimationUtility.CalculateTransformPath(bone, target.transform)))
                     throw new ArgumentException("Mapped bones require unique paths below the target Animator root.");
             ValidateOutputPath(request.outputPath);
-            return BuildSamplePlan(clips, fps, request.track.closeUnrepresentableMicroGaps);
+            if (request.restoreBlendShapeBaseline && !request.bakeBlendShapes)
+                throw new ArgumentException("BlendShape baseline recovery requires Include BlendShapes.");
+            if (request.bakeBlendShapes)
+            {
+                var expressions = new BlendShapeBakeChannels(target, clips.Select(c => ((MotionRelayClip)c.asset).source.Resolve(request.director)));
+                if (request.restoreBlendShapeBaseline) new BakeExpressionBaseline(expressions.SourceBindings);
+            }
+            return BuildSamplePlan(clips, fps, request.track.closeUnrepresentableMicroGaps, request.sampleCutNeighborhood);
         }
 
         private static bool Finite(double value) => !double.IsNaN(value) && !double.IsInfinity(value);
@@ -104,12 +116,14 @@ namespace SillBill.PandaMotionRelay.Editor
             public readonly double TimelineTime;
             public readonly float KeyTime;
             public readonly bool StartsStep;
+            public readonly bool Protected;
 
-            public BakeSample(double timelineTime, float keyTime, bool startsStep = false)
+            public BakeSample(double timelineTime, float keyTime, bool startsStep = false, bool protect = false)
             {
                 TimelineTime = timelineTime;
                 KeyTime = keyTime;
                 StartsStep = startsStep;
+                Protected = protect;
             }
         }
 
@@ -120,7 +134,7 @@ namespace SillBill.PandaMotionRelay.Editor
             return Math.Abs(frame - Math.Round(frame)) <= Math.Max(1, Math.Abs(frame)) * 8.881784197001252e-16;
         }
 
-        private static List<BakeSample> BuildSamplePlan(TimelineClip[] clips, double fps, bool closeMicroGaps)
+        private static List<BakeSample> BuildSamplePlan(TimelineClip[] clips, double fps, bool closeMicroGaps, bool cutNeighborhood)
         {
             const int maxSamples = 100001;
             double first = clips[0].start;
@@ -152,10 +166,31 @@ namespace SillBill.PandaMotionRelay.Editor
                 if (!byKey.ContainsKey(key)) byKey.Add(key, new BakeSample(time, key));
             }
 
+            if (cutNeighborhood)
+            {
+                // Material-time samples around internal ownership boundaries, including gaps. Keep the existing final-end hold.
+                // No assumption about a particular frame rate, scene time or playback frame rate.
+                var boundaries = byKey.Values.Where(s => s.StartsStep && s.TimelineTime > first && s.TimelineTime < last).ToArray();
+                foreach (var boundary in boundaries)
+                {
+                    for (int quarter = -4; quarter <= 4; quarter++)
+                    {
+                        if (quarter == 0) continue;
+                        AddLocal(boundary.TimelineTime + quarter / (4d * fps));
+                    }
+                    int bits = BitConverter.SingleToInt32Bits(boundary.KeyTime);
+                    if (bits > 0)
+                    {
+                        float key = BitConverter.Int32BitsToSingle(bits - 1);
+                        double time = first + key;
+                        if (time > first && time < boundary.TimelineTime) AddLocal(time);
+                    }
+                }
+            }
             var samples = new List<BakeSample>();
             foreach (var sample in byKey.Values)
             {
-                if (samples.Count > 0 && hasSubframes && sample.StartsStep)
+                if (samples.Count > 0 && !cutNeighborhood && hasSubframes && sample.StartsStep)
                 {
                     // Leave a few float ULPs for native AnimationClipPlayable's time conversion.
                     // The only held interval is from this key to the actual cut key.
@@ -179,12 +214,23 @@ namespace SillBill.PandaMotionRelay.Editor
             }
             return samples;
 
+            void AddLocal(double time)
+            {
+                if (time < first || time > last) return;
+                float key = (float)(time - first);
+                if (byKey.TryGetValue(key, out var existing))
+                    byKey[key] = new BakeSample(existing.TimelineTime, key, existing.StartsStep, true);
+                else byKey.Add(key, new BakeSample(time, key, false, true));
+                if (byKey.Count > maxSamples)
+                    throw new ArgumentException("Bake exceeds 100001 samples including local cut keys. Split the Timeline before baking.");
+            }
+
             void AddBoundary(double time, TimelineClip clip)
             {
                 float key = (float)(time - first);
                 if (byKey.TryGetValue(key, out var existing) && existing.TimelineTime != time)
                     throw InvalidTiming(clip, fps, "distinct boundaries coincide at AnimationClip float key precision");
-                byKey[key] = new BakeSample(time, key, true);
+                byKey[key] = new BakeSample(time, key, true, true);
                 hasSubframes |= !OnFrame(time, fps);
                 if (byKey.Count > maxSamples)
                     throw new ArgumentException("Bake exceeds 100001 samples including subframe keys. Split the Timeline before baking.");
@@ -230,7 +276,9 @@ namespace SillBill.PandaMotionRelay.Editor
                 channels.Add(new BoneCurves(bone, AnimationUtility.CalculateTransformPath(bone, target.transform), bone == hips, false, global && bone == hips, world, target.transform));
             var directorState = new BakeDirectorState(scope.Directors);
             var scene = new BakeSceneState();
-            var driverEvaluationState = new BakeDriverEvaluationState(clips.Select(c => ((MotionRelayClip)c.asset).source.Resolve(director)));
+            var face = request.bakeBlendShapes ? new BlendShapeBakeChannels(target, clips.Select(c => ((MotionRelayClip)c.asset).source.Resolve(director))) : null;
+            var expressionBaseline = request.restoreBlendShapeBaseline ? new BakeExpressionBaseline(face.SourceBindings) : null;
+            var driverEvaluationState = new BakeDriverEvaluationState(clips.Select(c => ((MotionRelayClip)c.asset).source.Resolve(director)).Concat(request.bakeBlendShapes ? new[] { target } : Array.Empty<Animator>()));
             var worldValidation = world || global ? new WorldBakeValidation(target) : null;
             AnimationClip result = null;
             bool saved = false;
@@ -239,9 +287,19 @@ namespace SillBill.PandaMotionRelay.Editor
                 busy = true;
                 driverEvaluationState.Prepare();
                 directorState.Prepare();
-                // Validate the complete evaluated range before recording any World curves.
-                // Procedural/constraint results cannot be inferred from clip bindings alone.
-                if (worldValidation != null)
+                if (expressionBaseline != null && expressionBaseline.HasChannels)
+                {
+                    // A renderer assignment cannot replace a running Timeline's captured defaults.
+                    // Remove its bindings first, then restore the actual Play Mode entry values.
+                    for (int i = scope.Directors.Count - 1; i >= 0; i--) scope.Directors[i].Stop();
+                    expressionBaseline.RestoreValues();
+                    scope.Evaluation.RebuildGraph();
+                }
+                // Legacy body-only bakes keep their validation prepass. Combined bakes validate
+                // while collecting transient samples, before any asset is created. Rewinding
+                // a completed Timeline can retain sparse expression defaults in Unity 2022.3.
+                // A single forward pass avoids that history-dependent input.
+                if (worldValidation != null && !request.bakeBlendShapes)
                     for (int i = 0; i < samples.Count; i++)
                     {
                         ThrowIfCanceled(request);
@@ -265,6 +323,21 @@ namespace SillBill.PandaMotionRelay.Editor
                     worldValidation?.Sample();
                     float time = samples[i].KeyTime;
                     foreach (var channel in channels) channel.Sample(time);
+                    if (face != null)
+                    {
+                        // Source has finished animation evaluation. Transfer first, then record final Target weights.
+                        Animator source = null;
+                        for (int c = clips.Length - 1; c >= 0; c--)
+                        {
+                            double end = c + 1 < clips.Length && request.track.closeUnrepresentableMicroGaps &&
+                                MotionRelayEvaluation.IsUnrepresentableMicroGap(clips[c], clips[c + 1], clips[0].start)
+                                ? clips[c + 1].start : clips[c].end;
+                            if (samples[i].TimelineTime < clips[c].start || samples[i].TimelineTime >= end) continue;
+                            source = ((MotionRelayClip)clips[c].asset).source.Resolve(director);
+                            break;
+                        }
+                        face.TransferAndSample(source, time);
+                    }
                     request.progress?.Invoke((float)(i + 1) / samples.Count);
                 }
                 result = new AnimationClip { name = Path.GetFileNameWithoutExtension(request.outputPath), frameRate = (float)fps, legacy = false };
@@ -274,6 +347,7 @@ namespace SillBill.PandaMotionRelay.Editor
                 var stepStarts = new HashSet<float>();
                 for (int i = 1; i < samples.Count; i++)
                 {
+                    if (samples[i].Protected) anchors.Add(i);
                     if (!samples[i].StartsStep) continue;
                     anchors.Add(i - 1);
                     anchors.Add(i);
@@ -281,7 +355,8 @@ namespace SillBill.PandaMotionRelay.Editor
                 }
                 for (int i = 0; i < channels.Count; i++)
                 {
-                    float progress = (float)i / channels.Count;
+                    float progress = (float)i / (channels.Count + (face?.CurveCount ?? 0));
+                    request.writeProgress?.Invoke(progress);
                     if (reduction > 0f) request.reductionProgress?.Invoke(progress);
                     ThrowIfCanceled(request);
                     foreach (var step in channels[i].Write(result, reduction, anchors))
@@ -292,17 +367,29 @@ namespace SillBill.PandaMotionRelay.Editor
                     }
                     if (reduction > 0f) yield return null;
                 }
+                if (face != null)
+                    foreach (var step in face.Write(result, channels.Count, request.writeProgress))
+                    {
+                        ThrowIfCanceled(request);
+                        yield return step;
+                        ThrowIfCanceled(request);
+                    }
+                request.writeProgress?.Invoke(1f);
                 if (reduction > 0f) request.reductionProgress?.Invoke(1f);
                 ThrowIfCanceled(request);
                 result.EnsureQuaternionContinuity();
-                foreach (var binding in AnimationUtility.GetCurveBindings(result))
+                var outputBindings = AnimationUtility.GetCurveBindings(result);
+                var outputCurves = new AnimationCurve[outputBindings.Length];
+                for (int b = 0; b < outputBindings.Length; b++)
                 {
-                    var curve = AnimationUtility.GetEditorCurve(result, binding);
+                    var curve = AnimationUtility.GetEditorCurve(result, outputBindings[b]);
                     for (int i = 0; i < curve.length; i++)
                         if (stepStarts.Contains(curve[i].time))
                             AnimationUtility.SetKeyRightTangentMode(curve, i, AnimationUtility.TangentMode.Constant);
-                    AnimationUtility.SetEditorCurve(result, binding, curve);
+                    outputCurves[b] = curve;
                 }
+                // Submit related quaternion components together; avoid transient partial rotations in Editor post-processing.
+                AnimationUtility.SetEditorCurves(result, outputBindings, outputCurves);
                 // Check again immediately before saving to prevent an accidental overwrite.
                 ThrowIfCanceled(request);
                 ValidateOutputPath(request.outputPath);
@@ -413,6 +500,8 @@ namespace SillBill.PandaMotionRelay.Editor
                             yield return step;
                     }
                 }
+                var bindings = new EditorCurveBinding[keys.Length];
+                var curves = new AnimationCurve[keys.Length];
                 for (int i = 0; i < keys.Length; i++)
                 {
                     var retained = i < 4 ? rotationKeys : positionKeys;
@@ -424,8 +513,10 @@ namespace SillBill.PandaMotionRelay.Editor
                         AnimationUtility.SetKeyRightTangentMode(curve, key, AnimationUtility.TangentMode.Linear);
                     }
                     string property = i < 4 ? "m_LocalRotation." + "xyzw"[i] : "m_LocalPosition." + "xyz"[i - 4];
-                    AnimationUtility.SetEditorCurve(clip, EditorCurveBinding.FloatCurve(path, typeof(Transform), property), curve);
+                    bindings[i] = EditorCurveBinding.FloatCurve(path, typeof(Transform), property);
+                    curves[i] = curve;
                 }
+                AnimationUtility.SetEditorCurves(clip, bindings, curves);
             }
 
             private IEnumerable Reduce(SortedSet<int> anchors, float limitSquared, Func<int, int, int, float, float> errorSquared, bool[] retained)

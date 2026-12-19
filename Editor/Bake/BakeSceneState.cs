@@ -18,7 +18,7 @@ namespace SillBill.PandaMotionRelay.Editor
                 {
                     if ((root.hideFlags & HideFlags.DontSave) != 0) continue;
                     foreach (var transform in root.GetComponentsInChildren<Transform>(true)) transforms.Add(new TransformState(transform));
-                    foreach (var renderer in root.GetComponentsInChildren<Renderer>(true)) renderers.Add(new RendererState { target = renderer, enabled = renderer.enabled });
+                    foreach (var renderer in root.GetComponentsInChildren<Renderer>(true)) renderers.Add(new RendererState(renderer));
                     foreach (var animator in root.GetComponentsInChildren<Animator>(true)) animators.Add(new AnimatorState { target = animator, enabled = animator.enabled });
                 }
         }
@@ -33,7 +33,7 @@ namespace SillBill.PandaMotionRelay.Editor
                 if (state.target.parent != state.parent) state.target.SetParent(state.parent, false);
                 state.target.localPosition = state.position; state.target.localRotation = state.rotation; state.target.localScale = state.scale;
             }
-            foreach (var state in renderers) if (state.target != null) state.target.enabled = state.enabled;
+            foreach (var state in renderers) state.Restore();
             foreach (var state in animators) if (state.target != null) state.target.enabled = state.enabled;
         }
 
@@ -49,7 +49,28 @@ namespace SillBill.PandaMotionRelay.Editor
                 rotation = target.localRotation; scale = target.localScale; active = target.gameObject.activeSelf;
             }
         }
-        private sealed class RendererState { public Renderer target; public bool enabled; }
+        private sealed class RendererState
+        {
+            private readonly Renderer target;
+            private readonly bool enabled;
+            private readonly float[] weights;
+            public RendererState(Renderer renderer)
+            {
+                target = renderer; enabled = renderer.enabled;
+                if (renderer is SkinnedMeshRenderer mesh && mesh.sharedMesh != null)
+                {
+                    weights = new float[mesh.sharedMesh.blendShapeCount];
+                    for (int i = 0; i < weights.Length; i++) weights[i] = mesh.GetBlendShapeWeight(i);
+                }
+            }
+            public void Restore()
+            {
+                if (target == null) return;
+                target.enabled = enabled;
+                if (weights != null && target is SkinnedMeshRenderer mesh && mesh.sharedMesh != null && mesh.sharedMesh.blendShapeCount == weights.Length)
+                    for (int i = 0; i < weights.Length; i++) mesh.SetBlendShapeWeight(i, weights[i]);
+            }
+        }
         private sealed class AnimatorState { public Animator target; public bool enabled; }
     }
 }

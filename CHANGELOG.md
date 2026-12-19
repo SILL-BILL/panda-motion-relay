@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.5-home.1] — Home validation candidate
+
+- Carry forward the optimal-reduction cancellation fix and isolated E2-M/N body/expression candidates.
+- Display the loaded package version in the Bake Window from PackageInfo; package.json is authoritative.
+- Add optional, separately installed self-authored Generic/Secondary validation harnesses and sanitized setup instructions.
+- No release, main adoption, Secondary/Generic product integration, or change to strict-cut quality requirements.
+
+
 ## 1.0.4
 
 - Add a 0–1 Optimal Reduction slider for Generic Bake. Reduce position and quaternion keys within a per-bone error budget while retaining clip endpoints and the keys around cuts and gap edges.

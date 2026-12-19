@@ -62,6 +62,16 @@ Bake Windowで対象のRelay Trackを選び、**Close Micro Gaps** をONにす�
 
 Bake中は使用するDriver Animatorを一時的に`AlwaysAnimate`へ切り替え、終了・取消・例外時に元のCulling Modeへ戻します。RendererがOFFでも身体アニメーションを採録できます。手動でCulling Modeを変更する必要はありません。Driver本体・親・Animatorは引き続き常時Activeにしてください。
 
+## E2-M 製品候補のBake設定（未Release）
+
+Bake Windowの **Sample Motion Near Cuts** は既定ONです。Timeline FPSをBakeの素材時間軸として、内部の切替・Gap境界の前後1fを1/4f間隔で局所採録し、境界直前のfloatキーまで出ていく演技を記録します。境界直前1f全体を止めず、最後の狭い区間だけConstantにします。最終終端は従来の保持と収録範囲を維持します。実時間の再生fpsを固定する機能ではありません。
+
+**Include BlendShapes** は既定OFFです。ONではSourceとTargetのSkinnedMeshRendererをAnimatorルート相対Path、Shapeを名前の完全一致で対応し、評価済みSourceから転送した後のTarget Weightを身体と同じClipへ記録します。Index順は対応付けに使いません。複数メッシュと常時0のShapeも含み、加算・Clamp・自動Blendはしません。対応するPath・名前の欠落／重複は開始前に拒否します。Gapでは直前Weightを保持し、成功・取消・例外で元WeightとCullingを復元します。Driverは引き続き常時Activeにします。
+
+Optimal Reductionは既存の身体曲線に適用し、局所採録キーと境界を保持します。表情は全サンプルを残します。APIでは`GenericBakeRequest.sampleCutNeighborhood`と`bakeBlendShapes`の明示指定が必要で、従来の呼び出しは既定動作を維持します。表情のRuntime Relay、Secondary Bake、Generic Driver/Target対応は追加していません。
+
+単一Clipの標準Animator／Timelineは、Cut直前の最終float時刻で後続値を先取りする既知制限があります。この候補は厳密なfloat時刻でのExact Cutを保証せず、境界外の元演技との補間差も解決しません。目視品質・整数再現・実時間の有限観測・厳密Cutは別々に判定します。
+
 ## Bake Modeの選び方
 
 | 目的 | 選択 | 再生条件 |
@@ -111,3 +121,13 @@ Blend、Relative Offset、Custom Root、Position Only／Rotation Only、Generic 
 ## License
 
 [MIT](LICENSE) — Gonsaku / SILL-BILL。キャラクターモデルや実戦テスト用の私有Assetは同梱しません。
+
+## E2-N 連続表情Bake候補（未Release）
+
+Include BlendShapesをONにすると **Restore Initial Weights** が既定ONです。Play開始直前の実際のSource Weightを記憶し、Bake開始時にTimelineのGraphを停止してからその値を戻し、Graphを再構築します。疎な曲線で終盤の値が冒頭へ残る状態を切り分けるためのEditor Bake設定です。全Weightを0にする処理ではありません。TargetのGameObjectを切り替えたりAnimatorをRebindしたりしません。
+
+初期Weightを変更するときはEdit Modeで設定し、Play Modeを入り直します。再生開始前の記録がない／SourceのMeshや階層が変わった場合は、推測で採録せず開始前に拒否します。成功・取消・例外では作業前の公開Scene／Director状態を復元しますが、Graph内部のキャッシュ同一性は保証しません。APIでは `GenericBakeRequest.restoreBlendShapeBaseline` の明示指定が必要です。厳密float Cutと境界外補間差は別の未解決事項です。
+
+## 自宅PC検証版
+
+このブランチは **1.0.5-home.1** の本人検証候補です。正式Releaseではありません。[取得・設定・既知制限](HOME_VALIDATION.md)と[独立PoC手順](Validation~/README.md)を参照してください。Bake Window右上の読み込み版をPackage Managerと照合します。
